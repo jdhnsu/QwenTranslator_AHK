@@ -278,7 +278,7 @@ OnAIInputChar(ih, char) {
     }
 }
 
-; 剪贴板 AI 处理: Ctrl+Alt+Y 将剪贴板内容发送给 AI 处理
+; 剪贴板 AI 处理: Ctrl+Alt+Y 将剪贴板内容发送给 翻译 处理
 ^!y::
 {
     ; 获取剪贴板内容

@@ -24,6 +24,8 @@ Persistent
 global API_KEY := ""
 global MODEL_NAME := "qwen-turbo"
 global API_URL := "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+global LOG_ENABLED := true ; 是否启用日志记录
+global LOG_DIR := A_ScriptDir . "\logs" ; 日志目录
 
 ; 加载配置文件
 LoadConfig()
@@ -73,9 +75,12 @@ MainHook.Start()
 global InputBuffer := ""
 global MaxBufferLen := 20 ; 只需保留最近的20个字符足够检测触发词
 global DebugMode := false ; 设置为 true 可在屏幕左上角显示当前捕获的按键流
+global TriggerLock := false ; 防止重复触发的锁
+global LastTriggerTime := 0 ; 上次触发时间戳
 
 OnGlobalKeyDown(ih, vk, sc) {
-    global InputBuffer
+    global InputBuffer, TriggerLock
+    
     ; 检查 Backspace (VK_BACK = 0x08)
     if (vk == 0x08) {
         ; 检查是否处于输入法组合状态 (IME Composing)
@@ -91,13 +96,27 @@ OnGlobalKeyDown(ih, vk, sc) {
             }
         }
     }
+    
+    ; 检查 Enter/Escape 键，重置缓冲区
+    if (vk == 0x0D || vk == 0x1B) { ; VK_RETURN = 0x0D, VK_ESCAPE = 0x1B
+        InputBuffer := ""
+        TriggerLock := false
+    }
 }
 
 OnGlobalChar(ih, char) {
-    global InputBuffer
+    global InputBuffer, TriggerLock, LastTriggerTime
+    
+    ; 如果正在触发中，跳过
+    if (TriggerLock)
+        return
     
     ; 过滤控制字符 (如 Backspace 本身可能产生的 Chr(8))
     if (Ord(char) < 32)
+        return
+    
+    ; 过滤输入法组合状态中的字符
+    if (IME_IsComposing())
         return
         
     ; 追加新字符
@@ -110,29 +129,48 @@ OnGlobalChar(ih, char) {
     
     ; 调试显示 (方便排查是否捕获到了正确的字符)
     if (DebugMode) {
-        ToolTip("Buffer: " . InputBuffer, 0, 0, 2) ; ID 2 避免覆盖其他 ToolTip
+        ToolTip("Buffer: [" . InputBuffer . "]", 0, 0, 2) ; ID 2 避免覆盖其他 ToolTip
     }
     
     ; 检查是否匹配触发词
     ; 使用 SetTimer 异步触发，避免阻塞 InputHook 的回调线程
     
-    ; 1. 检测 "/fy"
-    if (SubStr(InputBuffer, -3) = "/fy") {
-        InputBuffer := "" ; 重置以防重复
-        SetTimer(TriggerTranslateMode, -1) ; 负数表示只运行一次，立即执行
-    }
+    ; 防抖检测：距离上次触发至少间隔 500ms
+    currentTime := A_TickCount
+    if (currentTime - LastTriggerTime < 500)
+        return
     
-    ; 2. 检测 "/ai"
-    if (SubStr(InputBuffer, -3) = "/ai") {
-        InputBuffer := ""
-        SetTimer(TriggerAIMode, -1)
+    bufferLen := StrLen(InputBuffer)
+    
+    ; 1. 检测 "/fy" (支持大小写)
+    if (bufferLen >= 3) {
+        lastThree := SubStr(InputBuffer, -3)
+        if (lastThree = "/fy" || lastThree = "/FY" || lastThree = "/Fy") {
+            TriggerLock := true
+            LastTriggerTime := currentTime
+            InputBuffer := "" ; 重置以防重复
+            SetTimer(TriggerTranslateMode, -1) ; 负数表示只运行一次，立即执行
+            return
+        }
+        
+        ; 2. 检测 "/ai" (支持大小写)
+        if (lastThree = "/ai" || lastThree = "/AI" || lastThree = "/Ai") {
+            TriggerLock := true
+            LastTriggerTime := currentTime
+            InputBuffer := ""
+            SetTimer(TriggerAIMode, -1)
+            return
+        }
     }
 }
 
 TriggerTranslateMode() {
     ; 暂停主钩子，避免在输入翻译内容时触发其他东西
-    global MainHook
+    global MainHook, TriggerLock, InputBuffer
     MainHook.Stop()
+    
+    ; 短暂延迟确保键盘状态稳定
+    Sleep(50)
     
     ; 提示用户开始输入
     ToolTip("正在监听翻译内容... (输入 EEND 结束)")
@@ -148,11 +186,14 @@ TriggerTranslateMode() {
     
     fullText := ih.Input
     
-    ; 重启主钩子
+    ; 重置状态并重启主钩子
+    InputBuffer := ""
+    TriggerLock := false
     MainHook.Start()
     
-    ; 移除结尾的 EEND
-    if (SubStr(fullText, -4) = "EEND") || (SubStr(fullText, -4) = "eend") || (SubStr(fullText, -4) = "Eend") {
+    ; 移除结尾的 EEND (支持各种大小写组合)
+    endPattern := SubStr(fullText, -4)
+    if (StrLower(endPattern) = "eend") {
         translateText := SubStr(fullText, 1, StrLen(fullText) - 4)
     } else {
         translateText := fullText
@@ -169,15 +210,19 @@ TriggerTranslateMode() {
 }
 
 OnTranslateInputChar(ih, char) {
-    ; 检查当前累积的输入是否以 EEND 结尾
-    if (SubStr(ih.Input, -4) = "EEND") || (SubStr(ih.Input, -4) = "eend") {
+    ; 检查当前累积的输入是否以 EEND 结尾 (支持各种大小写)
+    endPattern := SubStr(ih.Input, -4)
+    if (StrLower(endPattern) = "eend") {
         ih.Stop()
     }
 }
 
 TriggerAIMode() {
-    global MainHook
+    global MainHook, TriggerLock, InputBuffer
     MainHook.Stop()
+    
+    ; 短暂延迟确保键盘状态稳定
+    Sleep(50)
 
     ToolTip("正在监听 AI 提问... (输入 END 结束)")
     
@@ -192,11 +237,14 @@ TriggerAIMode() {
     
     fullText := ih.Input
     
-    ; 重启主钩子
+    ; 重置状态并重启主钩子
+    InputBuffer := ""
+    TriggerLock := false
     MainHook.Start()
     
-    ; 移除结尾的 END
-    if (SubStr(fullText, -3) = "END") || (SubStr(fullText, -3) = "end") || (SubStr(fullText, -3) = "End") {
+    ; 移除结尾的 END (支持各种大小写组合)
+    endPattern := SubStr(fullText, -3)
+    if (StrLower(endPattern) = "end") {
         questionText := SubStr(fullText, 1, StrLen(fullText) - 3)
     } else {
         questionText := fullText
@@ -214,8 +262,9 @@ TriggerAIMode() {
 }
 
 OnAIInputChar(ih, char) {
-    ; 检查当前累积的输入是否以 END 结尾
-    if (SubStr(ih.Input, -3) = "END") || (SubStr(ih.Input, -3) = "end") {
+    ; 检查当前累积的输入是否以 END 结尾 (支持各种大小写)
+    endPattern := SubStr(ih.Input, -3)
+    if (StrLower(endPattern) = "end") {
         ih.Stop()
     }
 }
@@ -229,6 +278,68 @@ OnAIInputChar(ih, char) {
     }
 }
 
+; 剪贴板 AI 处理: Ctrl+Alt+Y 将剪贴板内容发送给 AI 处理
+^!y::
+{
+    ; 获取剪贴板内容
+    clipContent := A_Clipboard
+    
+    ; 检查剪贴板是否有有效内容
+    if (StrLen(Trim(clipContent)) == 0) {
+        ToolTip("剪贴板为空，请先复制内容")
+        SetTimer(() => ToolTip(), -2000)
+        return
+    }
+    
+    ; 调用现有的 AI 问答函数
+    DoTranslate(clipContent)
+}
+
+; ==============================================================================
+; LOGGING FUNCTIONS (日志功能函数)
+; ==============================================================================
+
+WriteLog(logType, inputText, outputText := "", errorMsg := "") {
+    global LOG_ENABLED, LOG_DIR
+    
+    if (!LOG_ENABLED)
+        return
+    
+    ; 确保日志目录存在
+    if (!DirExist(LOG_DIR)) {
+        try {
+            DirCreate(LOG_DIR)
+        } catch {
+            return ; 无法创建目录则跳过日志
+        }
+    }
+    
+    ; 生成日志文件名 (每天一个文件)
+    logFile := LOG_DIR . "\" . FormatTime(, "yyyy-MM-dd") . ".log"
+    
+    ; 生成时间戳
+    timestamp := FormatTime(, "yyyy-MM-dd HH:mm:ss")
+    
+    ; 构建日志内容
+    logEntry := "============================================================`n"
+    logEntry .= "[时间] " . timestamp . "`n"
+    logEntry .= "[类型] " . logType . "`n"
+    logEntry .= "[输入] " . inputText . "`n"
+    
+    if (errorMsg != "") {
+        logEntry .= "[错误] " . errorMsg . "`n"
+    } else if (outputText != "") {
+        logEntry .= "[输出] " . outputText . "`n"
+    }
+    
+    logEntry .= "`n"
+    
+    ; 写入文件 (追加模式)
+    try {
+        FileAppend(logEntry, logFile, "UTF-8")
+    }
+}
+
 ; ==============================================================================
 ; TRANSLATION FUNCTIONS (翻译功能函数)
 ; ==============================================================================
@@ -236,10 +347,13 @@ OnAIInputChar(ih, char) {
 DoTranslate(text) {
     ToolTip("正在翻译中...")
     
+    ; 记录请求日志
+    WriteLog("翻译请求", text)
+    
     ; 1. 构造请求数据
-    prompt := "你是一个专业的中英文翻译助手。检测用户输入的语言：" 
-            . "如果是中文，请直接翻译成英文；"
-            . "如果是英文，请直接翻译成中文。"
+    prompt := "你是一个专业的中日文翻译助手。检测用户输入的语言：" 
+            . "如果是中文，请直接翻译成日文；"
+            . "如果是日文，请直接翻译成中文。"
             . "不需要任何解释、拼音或额外文本，只输出翻译结果。"
     
     messages := []
@@ -274,20 +388,25 @@ DoTranslate(text) {
         if (parsed.Has("choices") && parsed["choices"].Length > 0) {
             translatedText := parsed["choices"][1]["message"]["content"]
             
+            ; 记录成功结果
+            WriteLog("翻译结果", text, translatedText)
+            
             ; 4. 复制到剪贴板并模拟输入
             A_Clipboard := translatedText
-            ToolTip("已复制到剪贴板，正在输入...")
+            ToolTip("...")
             
             Sleep(500)
             SendInput("{Raw}" . translatedText)
             
             SetTimer(() => ToolTip(), -1000)
         } else {
+            WriteLog("翻译失败", text, "", "未收到有效翻译结果")
             ToolTip("未收到有效翻译结果")
             SetTimer(() => ToolTip(), -3000)
         }
         
     } catch Error as err {
+        WriteLog("翻译错误", text, "", err.Message)
         ToolTip("发生错误: " . err.Message)
         SetTimer(() => ToolTip(), -3000)
     }
@@ -295,6 +414,9 @@ DoTranslate(text) {
 
 DoAskAI(text) {
     ToolTip("正在思考中...")
+    
+    ; 记录请求日志
+    WriteLog("AI提问", text)
     
     ; 1. 构造请求数据
     prompt := "你是一个智能助手。请简洁、准确地回答用户的问题。"
@@ -331,6 +453,9 @@ DoAskAI(text) {
         if (parsed.Has("choices") && parsed["choices"].Length > 0) {
             aiResponse := parsed["choices"][1]["message"]["content"]
             
+            ; 记录成功结果
+            WriteLog("AI回答", text, aiResponse)
+            
             ; 4. 复制到剪贴板并模拟输入
             A_Clipboard := aiResponse
             ToolTip("已复制到剪贴板，正在输入...")
@@ -345,11 +470,13 @@ DoAskAI(text) {
             
             SetTimer(() => ToolTip(), -1000)
         } else {
+            WriteLog("AI失败", text, "", "未收到有效回答")
             ToolTip("未收到有效回答")
             SetTimer(() => ToolTip(), -3000)
         }
         
     } catch Error as err {
+        WriteLog("AI错误", text, "", err.Message)
         ToolTip("发生错误: " . err.Message)
         SetTimer(() => ToolTip(), -3000)
     }
